@@ -113,8 +113,27 @@ impl AudioStream {
     ) -> Result<Self> {
         info!("Creating CPAL stream for device: {}", device.name);
 
+        #[cfg(target_os = "linux")]
+        let should_restore_source = device_type == DeviceType::System;
+
+        #[cfg(target_os = "linux")]
+        let restore_linux_source = || {
+            if should_restore_source {
+                if let Err(e) = super::devices::platform::linux::restore_default_source_after_system_capture_setup() {
+                    warn!("Failed to restore default source after system stream setup: {}", e);
+                }
+            }
+        };
+
         // Get the underlying cpal device and config
-        let (cpal_device, config) = get_device_and_config(&device).await?;
+        let (cpal_device, config) = match get_device_and_config(&device).await {
+            Ok(value) => value,
+            Err(e) => {
+                #[cfg(target_os = "linux")]
+                restore_linux_source();
+                return Err(e);
+            }
+        };
 
         info!("Audio config - Sample rate: {}, Channels: {}, Format: {:?}",
               config.sample_rate().0, config.channels(), config.sample_format());
@@ -130,10 +149,25 @@ impl AudioStream {
         );
 
         // Build the appropriate stream based on sample format
-        let stream = Self::build_stream(&cpal_device, &config, capture.clone())?;
+        let stream = match Self::build_stream(&cpal_device, &config, capture.clone()) {
+            Ok(stream) => stream,
+            Err(e) => {
+                #[cfg(target_os = "linux")]
+                restore_linux_source();
+                return Err(e);
+            }
+        };
 
         // Start the stream
-        stream.play()?;
+        if let Err(e) = stream.play() {
+            #[cfg(target_os = "linux")]
+            restore_linux_source();
+            return Err(e.into());
+        }
+
+        #[cfg(target_os = "linux")]
+        restore_linux_source();
+
         info!("CPAL stream started for device: {}", device.name);
 
         Ok(Self {
@@ -419,43 +453,89 @@ impl AudioStreamManager {
         let backend = get_current_backend();
         info!("🎙️ Starting audio streams with backend: {:?}", backend);
 
-        // Start microphone stream
-        if let Some(mic_device) = microphone_device {
-            info!("🎤 Creating microphone stream: {} (always uses CPAL)", mic_device.name);
-            match AudioStream::create(mic_device.clone(), self.state.clone(), DeviceType::Microphone, recording_sender.clone()).await {
-                Ok(stream) => {
-                    self.state.set_microphone_device(mic_device);
-                    self.state.set_capture_active(DeviceType::Microphone, true);
-                    self.microphone_stream = Some(stream);
-                    info!("✅ Microphone stream created successfully");
+        #[cfg(target_os = "linux")]
+        {
+            // On Linux we may temporarily route the default source while opening
+            // system-audio fallback capture. Start system first so the microphone
+            // stream binds after that temporary routing is restored.
+            if let Some(sys_device) = system_device.clone() {
+                info!("🔊 Creating system audio stream: {} (backend: {:?})", sys_device.name, backend);
+                match AudioStream::create(sys_device.clone(), self.state.clone(), DeviceType::System, recording_sender.clone()).await {
+                    Ok(stream) => {
+                        self.state.set_system_device(sys_device);
+                        self.state.set_capture_active(DeviceType::System, true);
+                        self.system_stream = Some(stream);
+                        info!("✅ System audio stream created with {:?} backend", backend);
+                    }
+                    Err(e) => {
+                        warn!("⚠️ Failed to create system audio stream: {}", e);
+                        // Don't fail if only system audio fails
+                    }
                 }
-                Err(e) => {
-                    error!("❌ Failed to create microphone stream: {}", e);
-                    self.state.finish_capture_setup();
-                    return Err(e);
-                }
+            } else {
+                info!("ℹ️ No system device specified, skipping system audio stream");
             }
-        } else {
-            info!("ℹ️ No microphone device specified, skipping microphone stream");
+
+            if let Some(mic_device) = microphone_device {
+                info!("🎤 Creating microphone stream: {} (always uses CPAL)", mic_device.name);
+                match AudioStream::create(mic_device.clone(), self.state.clone(), DeviceType::Microphone, recording_sender.clone()).await {
+                    Ok(stream) => {
+                        self.state.set_microphone_device(mic_device);
+                        self.state.set_capture_active(DeviceType::Microphone, true);
+                        self.microphone_stream = Some(stream);
+                        info!("✅ Microphone stream created successfully");
+                    }
+                    Err(e) => {
+                        error!("❌ Failed to create microphone stream: {}", e);
+                        self.state.finish_capture_setup();
+                        return Err(e);
+                    }
+                }
+            } else {
+                info!("ℹ️ No microphone device specified, skipping microphone stream");
+            }
         }
 
-        // Start system audio stream
-        if let Some(sys_device) = system_device {
-            info!("🔊 Creating system audio stream: {} (backend: {:?})", sys_device.name, backend);
-            match AudioStream::create(sys_device.clone(), self.state.clone(), DeviceType::System, recording_sender.clone()).await {
-                Ok(stream) => {
-                    self.state.set_system_device(sys_device);
-                    self.state.set_capture_active(DeviceType::System, true);
-                    self.system_stream = Some(stream);
-                    info!("✅ System audio stream created with {:?} backend", backend);
+        #[cfg(not(target_os = "linux"))]
+        {
+        // Start microphone stream
+            if let Some(mic_device) = microphone_device {
+                info!("🎤 Creating microphone stream: {} (always uses CPAL)", mic_device.name);
+                match AudioStream::create(mic_device.clone(), self.state.clone(), DeviceType::Microphone, recording_sender.clone()).await {
+                    Ok(stream) => {
+                        self.state.set_microphone_device(mic_device);
+                        self.state.set_capture_active(DeviceType::Microphone, true);
+                        self.microphone_stream = Some(stream);
+                        info!("✅ Microphone stream created successfully");
+                    }
+                    Err(e) => {
+                        error!("❌ Failed to create microphone stream: {}", e);
+                        self.state.finish_capture_setup();
+                        return Err(e);
+                    }
                 }
-                Err(e) => {
-                    warn!("⚠️ Failed to create system audio stream: {}", e);
-                    // Don't fail if only system audio fails
-                }
+            } else {
+                info!("ℹ️ No microphone device specified, skipping microphone stream");
             }
-        } else {
-            info!("ℹ️ No system device specified, skipping system audio stream");
+
+            // Start system audio stream
+            if let Some(sys_device) = system_device {
+                info!("🔊 Creating system audio stream: {} (backend: {:?})", sys_device.name, backend);
+                match AudioStream::create(sys_device.clone(), self.state.clone(), DeviceType::System, recording_sender.clone()).await {
+                    Ok(stream) => {
+                        self.state.set_system_device(sys_device);
+                        self.state.set_capture_active(DeviceType::System, true);
+                        self.system_stream = Some(stream);
+                        info!("✅ System audio stream created with {:?} backend", backend);
+                    }
+                    Err(e) => {
+                        warn!("⚠️ Failed to create system audio stream: {}", e);
+                        // Don't fail if only system audio fails
+                    }
+                }
+            } else {
+                info!("ℹ️ No system device specified, skipping system audio stream");
+            }
         }
 
         // Ensure at least one stream was created

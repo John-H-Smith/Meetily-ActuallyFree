@@ -107,6 +107,11 @@ pub fn parse_audio_device(name: &str) -> Result<AudioDevice> {
     AudioDevice::from_name(name)
 }
 
+#[cfg(target_os = "linux")]
+fn normalize_linux_system_audio_name(name: &str) -> String {
+    name.trim_end_matches(" (System Audio)").trim().to_string()
+}
+
 /// Get device and config for audio operations
 pub async fn get_device_and_config(
     audio_device: &AudioDevice,
@@ -124,9 +129,35 @@ pub async fn get_device_and_config(
 
         match audio_device.device_type {
             DeviceType::Input => {
+                #[cfg(target_os = "linux")]
+                let requested_input_name = {
+                    match super::microphone::resolve_linux_microphone_name_if_generic(&audio_device.name) {
+                        Ok(Some(concrete_name)) => {
+                            log::info!(
+                                "Linux microphone alias '{}' resolved to concrete input '{}'",
+                                audio_device.name,
+                                concrete_name
+                            );
+                            concrete_name
+                        }
+                        Ok(None) => audio_device.name.clone(),
+                        Err(e) => {
+                            log::warn!(
+                                "Failed to resolve Linux microphone alias '{}': {}",
+                                audio_device.name,
+                                e
+                            );
+                            audio_device.name.clone()
+                        }
+                    }
+                };
+
+                #[cfg(not(target_os = "linux"))]
+                let requested_input_name = audio_device.name.clone();
+
                 for device in host.input_devices()? {
                     if let Ok(name) = device.name() {
-                        if name == audio_device.name {
+                        if name == requested_input_name {
                             let default_config = device
                                 .default_input_config()
                                 .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;
@@ -154,17 +185,104 @@ pub async fn get_device_and_config(
 
                 #[cfg(target_os = "linux")]
                 {
-                    // For Linux, we use PulseAudio monitor sources for system audio
-                    if let Ok(pulse_host) = cpal::host_from_id(cpal::HostId::Alsa) {
-                        for device in pulse_host.input_devices()? {
-                            if let Ok(name) = device.name() {
-                                if name == audio_device.name {
-                                    let default_config = device
-                                        .default_input_config()
-                                        .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;
-                                    return Ok((device, default_config));
-                                }
+                    // Linux system audio must capture a monitor source (PipeWire/Pulse),
+                    // not a generic output or microphone capture endpoint.
+                    let requested_name = normalize_linux_system_audio_name(&audio_device.name);
+
+                    let capture_host = super::platform::linux::preferred_linux_system_capture_host()
+                        .map_err(|e| anyhow!("Failed to create Linux audio host: {}", e))?;
+
+                    let default_monitor_name =
+                        super::platform::linux::find_default_system_audio_monitor_name().ok();
+
+                    let mut fallback_match: Option<(u8, cpal::Device)> = None;
+
+                    for device in capture_host.input_devices()? {
+                        let Ok(name) = device.name() else {
+                            continue;
+                        };
+
+                        let name_lower = name.to_lowercase();
+                        if !name_lower.contains("monitor") {
+                            continue;
+                        }
+
+                        if name == requested_name {
+                            let default_config = device
+                                .default_input_config()
+                                .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;
+                            return Ok((device, default_config));
+                        }
+
+                        let mut score = 0u8;
+                        if let Some(default_name) = &default_monitor_name {
+                            if &name == default_name {
+                                score = 2;
                             }
+                        }
+                        if score < 1 && name_lower.contains(&requested_name.to_lowercase()) {
+                            score = 1;
+                        }
+
+                        let replace = match &fallback_match {
+                            Some((best_score, _)) => score > *best_score,
+                            None => true,
+                        };
+
+                        if replace {
+                            fallback_match = Some((score, device));
+                        }
+                    }
+
+                    if let Some((_, device)) = fallback_match {
+                        let default_config = device
+                            .default_input_config()
+                            .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;
+                        return Ok((device, default_config));
+                    }
+
+                    // Fallback path for ALSA-only CPAL setups:
+                    // CPAL may not expose Pulse/PipeWire monitor names, so we route
+                    // Pulse default source to the requested monitor and capture through
+                    // a generic CPAL input endpoint.
+                    if requested_name.to_lowercase().contains(".monitor") {
+                        if let Err(e) = super::platform::linux::route_default_source_for_system_capture(&requested_name) {
+                            log::warn!(
+                                "Failed to route default source to monitor '{}': {}",
+                                requested_name,
+                                e
+                            );
+                        } else {
+                            log::info!(
+                                "Linux system-audio fallback: routed default source to '{}' (temporary)",
+                                requested_name
+                            );
+                        }
+
+                        let mut pipewire_candidate: Option<cpal::Device> = None;
+                        let mut default_candidate: Option<cpal::Device> = None;
+
+                        for device in capture_host.input_devices()? {
+                            let Ok(name) = device.name() else {
+                                continue;
+                            };
+                            let lower = name.to_lowercase();
+
+                            if pipewire_candidate.is_none() && lower.contains("pipewire") {
+                                pipewire_candidate = Some(device);
+                                continue;
+                            }
+
+                            if default_candidate.is_none() && lower == "default" {
+                                default_candidate = Some(device);
+                            }
+                        }
+
+                        if let Some(device) = pipewire_candidate.or(default_candidate) {
+                            let default_config = device
+                                .default_input_config()
+                                .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;
+                            return Ok((device, default_config));
                         }
                     }
                 }

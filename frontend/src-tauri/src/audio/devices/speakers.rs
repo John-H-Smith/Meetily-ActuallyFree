@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use cpal::traits::{HostTrait, DeviceTrait};
 use log::{info, warn};
 
@@ -37,11 +37,8 @@ pub fn default_output_device() -> Result<AudioDevice> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("No default output device found"))?;
-        return Ok(AudioDevice::new(device.name()?, DeviceType::Output));
+        let monitor_name = super::platform::linux::find_default_system_audio_monitor_name()?;
+        return Ok(AudioDevice::new(monitor_name, DeviceType::Output));
     }
 }
 

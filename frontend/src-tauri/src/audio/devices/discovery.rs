@@ -31,6 +31,15 @@ pub async fn list_audio_devices() -> Result<Vec<AudioDevice>> {
     if let Ok(other_devices) = host.devices() {
         for device in other_devices {
             if let Ok(name) = device.name() {
+                #[cfg(target_os = "linux")]
+                {
+                    // Linux system audio capture must use monitor sources.
+                    // Hide non-monitor host devices from the System Audio picker.
+                    if !name.to_lowercase().contains("monitor") {
+                        continue;
+                    }
+                }
+
                 if !devices.iter().any(|d| d.name == name) {
                     devices.push(AudioDevice::new(name, DeviceType::Output));
                 }
