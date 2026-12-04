@@ -77,6 +77,14 @@ pub fn default_input_device() -> Result<AudioDevice> {
 
     #[cfg(target_os = "linux")]
     {
+        // The PipeWire default source is the microphone the user actually chose
+        // (Plasma/pavucontrol). Prefer it over guessing a concrete ALSA card.
+        if let Ok(source) = super::platform::linux::get_pactl_default_source() {
+            if !source.to_lowercase().contains(".monitor") {
+                return Ok(AudioDevice::new(source, DeviceType::Input));
+            }
+        }
+
         if let Some(default_dev) = host.default_input_device() {
             let default_name = default_dev.name()?;
 

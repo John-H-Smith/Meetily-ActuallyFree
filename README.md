@@ -136,6 +136,36 @@ pnpm install
 ./scripts/build-macos-apple-silicon.sh
 ```
 
+Linux release build (Vulkan GPU acceleration):
+
+```bash
+cd frontend
+pnpm install
+WHISPER_DONT_GENERATE_BINDINGS=1 pnpm run tauri:build:vulkan
+```
+
+The binary is written to `target/release/meetily` at the repository root.
+`WHISPER_DONT_GENERATE_BINDINGS=1` makes `whisper-rs-sys` use its bundled
+bindings; bindgen with recent clang (23+) generates opaque structs and the
+build fails with `no field ... on type whisper_full_params`. If that error was
+already cached, run `cargo clean -p whisper-rs-sys --release` once and rebuild.
+Use `tauri:build:vulkan` explicitly: `pnpm run tauri:build` auto-detects the GPU
+and picks `hipblas` (ROCm) on AMD cards.
+
+Linux audio capture needs PipeWire with `pipewire-alsa` and `pactl`. Microphone
+and system audio are both recorded through the ALSA `pipewire` device, pinned
+to the selected PipeWire source or to the output's monitor. To check the
+routing during a recording:
+
+```bash
+pw-link -l | grep -A1 -E "meetily-(microphone|system-audio):input"
+```
+
+`meetily-microphone` should be fed by your microphone source
+(`alsa_input...:capture_*`), and `meetily-system-audio` by the monitor of the
+output your call app plays to (`alsa_output...:monitor_FL/FR`). System audio
+only contains what plays on that output.
+
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for implementation details and the
 [`macOS release runbook`](.github/workflows/MACOS_RELEASE.md) for the native
 candidate, publication, and physical-device checks.

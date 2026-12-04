@@ -113,16 +113,13 @@ impl AudioStream {
     ) -> Result<Self> {
         info!("Creating CPAL stream for device: {}", device.name);
 
-        #[cfg(target_os = "linux")]
-        let should_restore_source = device_type == DeviceType::System;
-
+        // Linux system-audio fallback pins the ALSA pipewire PCM to a sink monitor
+        // via PIPEWIRE_ALSA (see platform::linux::pin_system_capture_target). The
+        // pin must outlive device open + stream start, then be removed so later
+        // streams (microphone) are not routed to the monitor too.
         #[cfg(target_os = "linux")]
         let restore_linux_source = || {
-            if should_restore_source {
-                if let Err(e) = super::devices::platform::linux::restore_default_source_after_system_capture_setup() {
-                    warn!("Failed to restore default source after system stream setup: {}", e);
-                }
-            }
+            super::devices::platform::linux::clear_system_capture_target();
         };
 
         // Get the underlying cpal device and config

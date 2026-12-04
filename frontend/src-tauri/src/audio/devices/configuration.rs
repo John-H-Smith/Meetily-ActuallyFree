@@ -129,6 +129,48 @@ pub async fn get_device_and_config(
 
         match audio_device.device_type {
             DeviceType::Input => {
+                // Linux/PipeWire: capture microphones as PipeWire sources through the
+                // ALSA `pipewire` PCM pinned to the source node. CPAL's ALSA host cannot
+                // open cards that PipeWire holds (USB headsets), so direct card capture
+                // silently fell back to an unrelated device.
+                #[cfg(target_os = "linux")]
+                {
+                    let lower = audio_device.name.to_lowercase();
+                    let pipewire_source = if matches!(lower.as_str(), "default" | "pipewire" | "pulse" | "sysdefault") {
+                        super::platform::linux::get_pactl_default_source()
+                            .ok()
+                            .filter(|s| !s.to_lowercase().contains(".monitor"))
+                    } else {
+                        super::platform::linux::resolve_pipewire_input_source(&audio_device.name)
+                    };
+
+                    if let Some(source) = pipewire_source {
+                        // Cleared by AudioStream::create / the availability probes.
+                        super::platform::linux::pin_capture_target(&source, false, "meetily-microphone");
+                        match super::platform::linux::open_pinned_pipewire_input(&host) {
+                            Ok(device) => {
+                                log::info!(
+                                    "Linux microphone '{}' -> PipeWire source '{}'",
+                                    audio_device.name,
+                                    source
+                                );
+                                let default_config = device
+                                    .default_input_config()
+                                    .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;
+                                return Ok((device, default_config));
+                            }
+                            Err(e) => {
+                                super::platform::linux::clear_system_capture_target();
+                                log::warn!(
+                                    "PipeWire capture for source '{}' unavailable ({}); trying ALSA devices",
+                                    source,
+                                    e
+                                );
+                            }
+                        }
+                    }
+                }
+
                 #[cfg(target_os = "linux")]
                 let requested_input_name = {
                     match super::microphone::resolve_linux_microphone_name_if_generic(&audio_device.name) {
@@ -242,43 +284,22 @@ pub async fn get_device_and_config(
                     }
 
                     // Fallback path for ALSA-only CPAL setups:
-                    // CPAL may not expose Pulse/PipeWire monitor names, so we route
-                    // Pulse default source to the requested monitor and capture through
-                    // a generic CPAL input endpoint.
+                    // CPAL does not expose Pulse/PipeWire monitor sources, so we capture
+                    // through the generic `pipewire`/`default` ALSA PCM and pin that
+                    // stream to the sink's monitor via PIPEWIRE_ALSA stream properties.
+                    // The global default source is left untouched (re-routing it made
+                    // WirePlumber move the stream back to the microphone).
+                    // Must be set before enumeration: CPAL opens PCM handles there.
+                    // Cleared by AudioStream::create once the stream is playing.
                     if requested_name.to_lowercase().contains(".monitor") {
-                        if let Err(e) = super::platform::linux::route_default_source_for_system_capture(&requested_name) {
-                            log::warn!(
-                                "Failed to route default source to monitor '{}': {}",
-                                requested_name,
-                                e
-                            );
-                        } else {
-                            log::info!(
-                                "Linux system-audio fallback: routed default source to '{}' (temporary)",
-                                requested_name
-                            );
-                        }
+                        let sink_name = super::platform::linux::monitor_source_to_sink_name(&requested_name);
+                        super::platform::linux::pin_system_capture_target(&sink_name);
+                        log::info!(
+                            "Linux system-audio fallback: pinning ALSA pipewire capture to monitor of sink '{}'",
+                            sink_name
+                        );
 
-                        let mut pipewire_candidate: Option<cpal::Device> = None;
-                        let mut default_candidate: Option<cpal::Device> = None;
-
-                        for device in capture_host.input_devices()? {
-                            let Ok(name) = device.name() else {
-                                continue;
-                            };
-                            let lower = name.to_lowercase();
-
-                            if pipewire_candidate.is_none() && lower.contains("pipewire") {
-                                pipewire_candidate = Some(device);
-                                continue;
-                            }
-
-                            if default_candidate.is_none() && lower == "default" {
-                                default_candidate = Some(device);
-                            }
-                        }
-
-                        if let Some(device) = pipewire_candidate.or(default_candidate) {
+                        if let Ok(device) = super::platform::linux::open_pinned_pipewire_input(&capture_host) {
                             let default_config = device
                                 .default_input_config()
                                 .map_err(|e| anyhow!("Failed to get default input config: {}", e))?;

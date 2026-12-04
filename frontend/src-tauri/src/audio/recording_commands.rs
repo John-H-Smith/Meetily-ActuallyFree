@@ -397,6 +397,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
             }
         }
     };
+    // Availability probe only: drop any Linux PIPEWIRE_ALSA pin it set up.
+    #[cfg(target_os = "linux")]
+    super::devices::platform::linux::clear_system_capture_target();
 
     // Always ensure a meeting name is set so incremental saver initializes
     let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
@@ -632,6 +635,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     } else {
         default_output_device().ok().map(Arc::new)
     };
+    // Availability probe only: drop any Linux PIPEWIRE_ALSA pin it set up.
+    #[cfg(target_os = "linux")]
+    super::devices::platform::linux::clear_system_capture_target();
 
     // Async-first approach for custom devices - no more blocking operations!
     info!("ðŸš€ Starting async recording initialization with custom devices");
